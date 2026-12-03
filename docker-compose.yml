@@ -1,0 +1,17 @@
+services:
+  trace-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: print-sheet-trace:latest
+    container_name: print-sheet-trace
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件位置（挂载卷内，容器重建后数据仍在）
+      DB_PATH: /app/data/trace.db
+      # 首次启动且库为空时写入演示交接单（幂等，已存在则跳过）
+      SEED_DEMO: "true"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
