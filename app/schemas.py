@@ -22,6 +22,14 @@ class HandoverCreate(BaseModel):
         description="版别/版本标识（同一版），如 EDITION-A 或 教材彩印版",
         examples=["EDITION-A"],
     )
+    kind: Literal["regular", "reprint"] = Field(
+        default="regular",
+        description=(
+            "单据类型：regular=常规单（装订时换下旧印张的来源单，旧单本身按常规单入库）；"
+            "reprint=补印单（同版同号补印的替换件，只能作为换料的换入方）"
+        ),
+        examples=["regular", "reprint"],
+    )
     sheet_start: int = Field(ge=1, description="交接号段起始张号（含）")
     sheet_end: int = Field(ge=1, description="交接号段结束张号（含），须 >= sheet_start")
     delivered_at: datetime = Field(
@@ -88,6 +96,7 @@ class HandoverOut(BaseModel):
     id: int
     code: str
     edition: str
+    kind: Literal["regular", "reprint"] = Field(description="单据类型：常规单 / 补印单")
     sheet_start: int
     sheet_end: int
     delivered_at: str
@@ -148,3 +157,75 @@ class InspectionRegisteredOut(BaseModel):
     handover: HandoverOut
     sample_point: SamplePointOut
     report: ReportOut
+
+
+class SwapCreate(BaseModel):
+    code: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[\w\-.:/]+$",
+        description="换料单号，全局唯一；凭此单号可查当次换出/换入来源",
+        examples=["HL-20261203-01"],
+    )
+    handover_code: str = Field(
+        min_length=1, max_length=64, description="常规单单号（换料发生在这张单的号段上）"
+    )
+    segment_start: int = Field(ge=1, description="待换号段起始张号（含）")
+    segment_end: int = Field(ge=1, description="待换号段结束张号（含），须 >= segment_start")
+    expected_source_code: str = Field(
+        min_length=1,
+        max_length=64,
+        description="预期拆下的来源单单号；整段每一张当前在手的来源都必须等于它，才整段换料",
+    )
+    reprint_code: str = Field(
+        min_length=1,
+        max_length=64,
+        description="补印单单号（kind=reprint，同版；号段须覆盖待换号段，整体即同版同号）",
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> "SwapCreate":
+        if self.segment_start > self.segment_end:
+            raise ValueError("segment_start 不能大于 segment_end（待换号段必须连续且起<=止）")
+        for field in ("code", "handover_code", "expected_source_code", "reprint_code"):
+            setattr(self, field, getattr(self, field).strip())
+        return self
+
+
+class HandoverBriefOut(BaseModel):
+    id: int
+    code: str
+    edition: str
+    kind: Literal["regular", "reprint"]
+    sheet_start: int
+    sheet_end: int
+
+
+class SwapItemOut(BaseModel):
+    sheet_no: int
+    source_before: HandoverBriefOut = Field(description="换出：换料时该张号在手的来源单（已固化）")
+    source_after: HandoverBriefOut = Field(description="换入：换料后该张号在手的来源单（已固化）")
+
+
+class SwapOut(BaseModel):
+    id: int
+    code: str
+    handover: HandoverBriefOut = Field(description="常规单")
+    segment: SegmentOut
+    expected_source: HandoverBriefOut = Field(description="提交时声明的预期拆下来源单")
+    reprint: HandoverBriefOut = Field(description="换入的补印单")
+    created_at: str
+    items: list[SwapItemOut] = Field(description="逐张换出/换入来源（按张号升序）")
+
+
+class SourceRunOut(BaseModel):
+    start: int = Field(description="连续同源号段起始张号（含）")
+    end: int = Field(description="连续同源号段结束张号（含）")
+    length: int
+    source: HandoverBriefOut = Field(description="该段当前在手的来源单")
+
+
+class SourcesOut(BaseModel):
+    handover: HandoverBriefOut
+    runs: list[SourceRunOut] = Field(description="整单各张号现用来源，连续同源已合并列出")
+    swap_count: int = Field(description="该单已入账换料次数")

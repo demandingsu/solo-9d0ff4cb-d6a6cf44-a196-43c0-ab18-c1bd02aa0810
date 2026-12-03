@@ -2,11 +2,15 @@
 
 存储单位：
 - ``handovers``：一张交接单 = 一个同一版连续号段（sheet_start..sheet_end，含两端）+ 实交时间；
+  ``kind='regular'`` 为常规单，``kind='reprint'`` 为装订返工用的补印单（同版同号）；
 - ``sample_points``：一个样点 = 交接单内一个样点张号（交接单内张号唯一）；
-- ``reports``：一次上报事件 = 某样点在某上报时间的合格结论（同一样点上报时间唯一）。
+- ``reports``：一次上报事件 = 某样点在某上报时间的合格结论（同一样点上报时间唯一）；
+- ``swaps``：一次已入账的换料单，记录常规单、待换号段、换出（预期来源）与换入（补印单）；
+- ``sheet_sources``：常规单内某张号当前在手的来源单；未落行的张号默认来源为常规单本身。
 
 缺依据/有依据号段是读取时由领域逻辑实时计算的派生单位，不另存第二份结论，
-保证“当时”和“最新”两份结果基于同一份已入库记录。
+保证“当时”和“最新”两份结果基于同一份已入库记录。换料只追加 ``swaps`` 并更新
+``sheet_sources``，换料历史中换出/换入的来源值保持不变。
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ CREATE TABLE IF NOT EXISTS handovers (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     code         TEXT    NOT NULL UNIQUE,
     edition      TEXT    NOT NULL,
+    kind         TEXT    NOT NULL DEFAULT 'regular' CHECK (kind IN ('regular', 'reprint')),
     sheet_start  INTEGER NOT NULL CHECK (sheet_start >= 1),
     sheet_end    INTEGER NOT NULL CHECK (sheet_end >= sheet_start),
     delivered_at TEXT    NOT NULL,
@@ -48,6 +53,37 @@ CREATE INDEX IF NOT EXISTS idx_sample_points_handover
     ON sample_points(handover_id, sheet_no);
 CREATE INDEX IF NOT EXISTS idx_reports_sample_time
     ON reports(sample_id, reported_at);
+
+CREATE TABLE IF NOT EXISTS swaps (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                TEXT    NOT NULL UNIQUE,
+    handover_id         INTEGER NOT NULL REFERENCES handovers(id) ON DELETE CASCADE,
+    reprint_id          INTEGER NOT NULL REFERENCES handovers(id),
+    segment_start       INTEGER NOT NULL,
+    segment_end         INTEGER NOT NULL CHECK (segment_end >= segment_start),
+    expected_source_id  INTEGER NOT NULL REFERENCES handovers(id),
+    created_at          TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    CHECK (segment_start >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS swap_items (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    swap_id         INTEGER NOT NULL REFERENCES swaps(id) ON DELETE CASCADE,
+    sheet_no        INTEGER NOT NULL,
+    source_before_id INTEGER NOT NULL REFERENCES handovers(id),
+    source_after_id  INTEGER NOT NULL REFERENCES handovers(id),
+    CHECK (sheet_no >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS sheet_sources (
+    handover_id INTEGER NOT NULL REFERENCES handovers(id) ON DELETE CASCADE,
+    sheet_no    INTEGER NOT NULL CHECK (sheet_no >= 1),
+    source_id   INTEGER NOT NULL REFERENCES handovers(id),
+    PRIMARY KEY (handover_id, sheet_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_swaps_handover ON swaps(handover_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_swap_items_sheet ON swap_items(swap_id, sheet_no);
 """
 
 
@@ -70,4 +106,11 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    # 兼容旧库：基线版本没有 ``kind`` 列，旧库升级时补列并默认为常规单。
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(handovers)").fetchall()}
+    if "kind" not in columns:
+        conn.execute(
+            "ALTER TABLE handovers ADD COLUMN kind TEXT NOT NULL DEFAULT 'regular' "
+            "CHECK (kind IN ('regular', 'reprint'))"
+        )
     conn.commit()

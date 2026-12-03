@@ -74,13 +74,113 @@ def seed_demo(conn: sqlite3.Connection) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------- #
+# 演示用：装订返工换料（常规单 + 补印单）
+# --------------------------------------------------------------------------- #
+
+REWORK_CODE = "JJ-DEMO-20261203-01"
+REPRINT_CODE = "JJ-DEMO-20261203-01-BU"
+SWAP_CODES = ("HL-DEMO-20261203-01", "HL-DEMO-20261203-02")
+
+
+def seed_rework(conn: sqlite3.Connection) -> bool:
+    """写入返工换料演示单：常规单 + 两张补印单 + 两次换料（幂等）。"""
+    if get_handover_by_code(conn, REWORK_CODE) is not None:
+        return False
+
+    regular = create_handover(
+        conn,
+        HandoverCreate(
+            code=REWORK_CODE,
+            edition="EDITION-A / 教材彩印版",
+            sheet_start=1001,
+            sheet_end=1200,
+            delivered_at=parse_ts("2026-12-03T09:00:00+08:00"),
+            note="演示单：装订返工换料，常规单；补印件见 -BU / -BU2 两张补印单",
+        ),
+    )
+    reprint = create_handover(
+        conn,
+        HandoverCreate(
+            code=REPRINT_CODE,
+            edition="EDITION-A / 教材彩印版",
+            kind="reprint",
+            sheet_start=1080,
+            sheet_end=1100,
+            delivered_at=parse_ts("2026-12-03T09:30:00+08:00"),
+            note="演示单：同版同号补印件（1080–1100），整单抽检合格",
+        ),
+    )
+    reprint2 = create_handover(
+        conn,
+        HandoverCreate(
+            code=REPRINT_CODE + "2",
+            edition="EDITION-A / 教材彩印版",
+            kind="reprint",
+            sheet_start=1080,
+            sheet_end=1100,
+            delivered_at=parse_ts("2026-12-03T14:00:00+08:00"),
+            note="演示单：同一号段第二次补印，供二次换料",
+        ),
+    )
+
+    def register(handover: dict, sheet_no: int, reported_at: str, qualified: bool, note: str) -> None:
+        register_inspection(
+            conn,
+            handover,
+            InspectionCreate(
+                sheet_no=sheet_no,
+                reported_at=parse_ts(reported_at),
+                qualified=qualified,
+                note=note,
+            ),
+        )
+
+    for sheet_no in (1080, 1090, 1100):
+        register(reprint, sheet_no, "2026-12-03T09:20:00+08:00", True, "补印件抽检合格")
+    for sheet_no in (1080, 1090, 1100):
+        register(reprint2, sheet_no, "2026-12-03T13:50:00+08:00", True, "第二张补印件抽检合格")
+
+    from .errors import ApiError
+    from .repo import create_swap
+    from .schemas import SwapCreate
+
+    def swap(code: str, expected: dict, to: dict) -> None:
+        try:
+            create_swap(
+                conn,
+                SwapCreate(
+                    code=code,
+                    handover_code=REWORK_CODE,
+                    segment_start=to["sheet_start"],
+                    segment_end=to["sheet_end"],
+                    expected_source_code=expected["code"],
+                    reprint_code=to["code"],
+                ),
+                get_handover_by_code(conn, REWORK_CODE),
+                expected,
+                to,
+            )
+        except ApiError:
+            conn.rollback()
+
+    swap(SWAP_CODES[0], regular, reprint)
+    swap(SWAP_CODES[1], reprint, reprint2)
+    conn.commit()
+    return True
+
+
 def main() -> None:
     db_path = os.environ.get("DB_PATH", "data/trace.db")
     conn = connect(db_path)
     try:
         init_schema(conn)
         created = seed_demo(conn)
-        print(f"demo seed: {'created ' + DEMO_CODE if created else DEMO_CODE + ' already exists, skipped'} ({db_path})")
+        rework = seed_rework(conn)
+        print(
+            f"demo seed: {DEMO_CODE} ({'created' if created else 'already exists, skipped'}), "
+            f"{REWORK_CODE} ({'created' if rework else 'already exists, skipped'}) ({db_path})"
+        )
     finally:
         conn.close()
 

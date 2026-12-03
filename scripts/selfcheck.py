@@ -6,7 +6,9 @@
 
 会创建一个带时间戳的独立交接单，完整演练：
 录入号段 -> 6 个样点登记 -> 双视角号段断言 -> 重复上报时间 409 ->
-越界张号 422 -> 补登旧记录改变“当时”结论 -> 新上报时间改判改变“最新”结论。
+越界张号 422 -> 补登旧记录改变“当时”结论 -> 新上报时间改判改变“最新”结论；
+随后用独立常规单/补印单演练整段换料、来源合并查询、凭换料单号查历史、
+退单与二次换料。
 """
 
 from __future__ import annotations
@@ -165,6 +167,73 @@ def main() -> int:
 
     _, all_reviews = request("GET", "/api/reviews")
     check("/api/reviews 按交接单列出结果", isinstance(all_reviews, list) and any(r["handover"]["id"] == hid for r in all_reviews))
+
+    # ------------------------------------------------------------------ #
+    # 换料：常规单 + 补印单 + 二次换料
+    # ------------------------------------------------------------------ #
+    rework_code = f"SELFCHECK-RW-{int(time.time())}"
+    reprint_code = f"{rework_code}-BU"
+    reprint2_code = f"{rework_code}-BU2"
+    request("POST", "/api/handovers", {
+        "code": rework_code, "edition": "SELFCHECK-EDITION",
+        "sheet_start": 300, "sheet_end": 420,
+        "delivered_at": "2026-12-01T18:00:00+08:00",
+    }, expected_status=201)
+    for code in (reprint_code, reprint2_code):
+        request("POST", "/api/handovers", {
+            "code": code, "edition": "SELFCHECK-EDITION", "kind": "reprint",
+            "sheet_start": 340, "sheet_end": 360,
+            "delivered_at": "2026-12-01T18:00:00+08:00",
+        }, expected_status=201)
+        for sheet in (340, 345, 350, 355, 360):
+            request("POST", "/api/inspections", {
+                "handover_code": code, "sheet_no": sheet,
+                "reported_at": "2026-12-02T09:00:00+08:00", "qualified": True,
+            }, expected_status=201)
+
+    def do_swap(swap_code: str, expected: str, reprint: str, expected_status: int):
+        return request("POST", "/api/swaps", {
+            "code": swap_code, "handover_code": rework_code,
+            "segment_start": 340, "segment_end": 360,
+            "expected_source_code": expected, "reprint_code": reprint,
+        }, expected_status=expected_status)
+
+    status, swap1 = do_swap(f"{rework_code}-HL1", rework_code, reprint_code, 201)
+    check("整段换料入账 201", status == 201 and swap1["segment"]["length"] == 21, str(swap1)[:200])
+    check("换料单固化换出=常规单、换入=补印单",
+          swap1["items"][0]["source_before"]["code"] == rework_code
+          and swap1["items"][0]["source_after"]["code"] == reprint_code,
+          str(swap1["items"][0]))
+
+    # 退单（仍在用旧来源声称整段）不改来源、不占补印件
+    status, rejected = do_swap(f"{rework_code}-HL-BAD", rework_code, reprint_code, 409)
+    check("整段来源不符 -> 退单 409（按变动后记录判断）",
+          status == 409 and "并非整段来自预期来源" in rejected["detail"], str(rejected)[:200])
+
+    # 二次换料：当前来源（第一张补印件）换成第二张补印件
+    status, swap2 = do_swap(f"{rework_code}-HL2", reprint_code, reprint2_code, 201)
+    check("同一号段二次换料 201", status == 201
+          and swap2["items"][0]["source_before"]["code"] == reprint_code
+          and swap2["items"][0]["source_after"]["code"] == reprint2_code,
+          str(swap2["items"][0]))
+
+    _, sources = request("GET", f"/api/handovers/by-code/{rework_code}/sources")
+    check("来源合并：[300,339] 常规 / [340,360] 第二张补印 / [361,420] 常规",
+          [(r["start"], r["end"], r["source"]["code"]) for r in sources["runs"]]
+          == [(300, 339, rework_code), (340, 360, reprint2_code), (361, 420, rework_code)],
+          str([(r["start"], r["end"], r["source"]["code"]) for r in sources["runs"]]))
+
+    _, history1 = request("GET", f"/api/swaps/{rework_code}-HL1")
+    _, history2 = request("GET", f"/api/swaps/{rework_code}-HL2")
+    check("凭换料单号查当次换出/换入（第一次）",
+          history1["items"][0]["source_before"]["code"] == rework_code
+          and history1["items"][0]["source_after"]["code"] == reprint_code, str(history1["items"][0]))
+    check("凭换料单号查当次换出/换入（第二次）",
+          history2["items"][0]["source_before"]["code"] == reprint_code
+          and history2["items"][0]["source_after"]["code"] == reprint2_code, str(history2["items"][0]))
+    check("退单未写入换料历史",
+          len(request("GET", f"/api/handovers/by-code/{rework_code}/swaps")[1]) == 2,
+          str(request("GET", f"/api/handovers/by-code/{rework_code}/swaps")[1])[:200])
 
     print(f"\n== 自测完成：{CHECKS - len(FAILURES)}/{CHECKS} 项通过 ==")
     if FAILURES:

@@ -1,4 +1,4 @@
-"""HTTP 路由：交接单录入、抽检登记、双视角追查。"""
+"""HTTP 路由：交接单录入、抽检登记、双视角追查、换料与来源追查。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ from .schemas import (
     InspectionRegisteredOut,
     InspectionRequest,
     ReviewOut,
+    SourcesOut,
+    SwapCreate,
+    SwapOut,
 )
 
 router = APIRouter(prefix="/api", tags=["印张质检追查"])
@@ -215,3 +218,140 @@ def list_segments(
 )
 def list_all_reviews(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict]:
     return [build_review(conn, handover) for handover in repo.list_handovers(conn)]
+
+
+# --------------------------------------------------------------------------- #
+# 换料与来源追查
+# --------------------------------------------------------------------------- #
+
+
+def _lookup_handover_by_code(conn: sqlite3.Connection, code: str, label: str) -> dict:
+    handover = repo.get_handover_by_code(conn, code)
+    if handover is None:
+        raise ApiError(404, f"{label} {code!r} 不存在，请先 POST /api/handovers 录入")
+    return handover
+
+
+@router.post(
+    "/swaps",
+    response_model=SwapOut,
+    status_code=201,
+    summary="5. 整段换料：常规单 + 待换号段 + 预期拆下来源 + 补印单",
+)
+def create_swap(body: SwapCreate, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
+    """装订返工换料。
+
+    入账条件（全部满足才整段换料）：
+    1. 待换号段整段、逐张当前在手的来源都等于提交的预期来源单；
+    2. 补印件按最新抽检在待换号段内每张都有放行依据；
+    3. 补印件从未换入过任何单；
+    4. 补印件与常规单同版，且补印件号段覆盖待换号段（同版同号）。
+    提交即按当时数据库内已变动后的记录判断（此前的补登或其他换料先入账即生效）。
+    同一号段可多次换料；每次都会固化当次换出/换入来源，供按换料单号追查。
+    校验与写入在同一事务内完成；任一条件不满足只退单，不改来源、不占补印件。
+    """
+    regular = _lookup_handover_by_code(conn, body.handover_code, "常规单")
+    expected_source = _lookup_handover_by_code(conn, body.expected_source_code, "预期来源单")
+    reprint = _lookup_handover_by_code(conn, body.reprint_code, "补印单")
+
+    if regular["kind"] != "regular":
+        raise ApiError(
+            422, f"单号 {regular['code']!r} 不是常规单（kind={regular['kind']!r}），换料只能记在常规单上"
+        )
+    if not (regular["sheet_start"] <= body.segment_start <= body.segment_end <= regular["sheet_end"]):
+        raise ApiError(
+            422,
+            f"待换号段 [{body.segment_start}–{body.segment_end}] 不在常规单号段 "
+            f"[{regular['sheet_start']}–{regular['sheet_end']}] 内",
+        )
+    if reprint["kind"] != "reprint":
+        raise ApiError(
+            422, f"单号 {reprint['code']!r} 不是补印单（kind={reprint['kind']!r}），不能作为换入件"
+        )
+    if not (
+        reprint["sheet_start"] <= body.segment_start
+        and body.segment_end <= reprint["sheet_end"]
+    ):
+        raise ApiError(
+            422,
+            f"补印单 {reprint['code']!r} 的号段 [{reprint['sheet_start']}–{reprint['sheet_end']}] "
+            f"未覆盖待换号段 [{body.segment_start}–{body.segment_end}]；补印件须同版同号",
+        )
+    if reprint["id"] in (regular["id"], expected_source["id"]):
+        raise ApiError(422, "补印单不能与常规单或预期来源单是同一张单")
+
+    swapped = repo.create_swap(conn, body, regular, expected_source, reprint)
+    return swapped
+
+
+@router.get(
+    "/swaps/{code}",
+    response_model=SwapOut,
+    summary="6. 凭换料单号查当时换出（来源）与换入（补印件）",
+)
+def get_swap(code: str, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
+    swap = repo.get_swap_by_code(conn, code)
+    if swap is None:
+        raise ApiError(404, f"换料单号 {code!r} 不存在")
+    return swap
+
+
+@router.get(
+    "/handovers/{handover_id}/swaps",
+    response_model=list[SwapOut],
+    summary="按交接单列出已入账换料单（按入账先后）",
+)
+def list_handover_swaps(
+    handover_id: int, conn: sqlite3.Connection = Depends(get_conn)
+) -> list[dict]:
+    handover = require_handover(conn, handover_id)
+    return repo.list_swaps_for_handover(conn, handover["id"])
+
+
+@router.get(
+    "/handovers/by-code/{code}/swaps",
+    response_model=list[SwapOut],
+    summary="按交接单号列出已入账换料单（按入账先后）",
+)
+def list_handover_swaps_by_code(
+    code: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> list[dict]:
+    handover = repo.get_handover_by_code(conn, code)
+    if handover is None:
+        raise ApiError(404, f"交接单号 {code!r} 不存在")
+    return repo.list_swaps_for_handover(conn, handover["id"])
+
+
+@router.get(
+    "/handovers/{handover_id}/sources",
+    response_model=SourcesOut,
+    summary="7. 整单各号段现用来源（连续同源合并列出）",
+)
+def list_sources(handover_id: int, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
+    handover = require_handover(conn, handover_id)
+    return _sources_payload(conn, handover)
+
+
+@router.get(
+    "/handovers/by-code/{code}/sources",
+    response_model=SourcesOut,
+    summary="7. 按交接单号查整单各号段现用来源（连续同源合并列出）",
+)
+def list_sources_by_code(code: str, conn: sqlite3.Connection = Depends(get_conn)) -> dict:
+    handover = repo.get_handover_by_code(conn, code)
+    if handover is None:
+        raise ApiError(404, f"交接单号 {code!r} 不存在")
+    return _sources_payload(conn, handover)
+
+
+def _sources_payload(conn: sqlite3.Connection, handover: dict) -> dict:
+    brief = repo.get_brief(conn, handover["id"])
+    assert brief is not None
+    swap_count = conn.execute(
+        "SELECT COUNT(*) FROM swaps WHERE handover_id = ?", (handover["id"],)
+    ).fetchone()[0]
+    return {
+        "handover": brief,
+        "runs": repo.source_runs(conn, handover),
+        "swap_count": swap_count,
+    }
